@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-pixel-grader",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Non-Multimodal Vision Embedding for DSH: a native vision-assist toolkit that turns frames into structured pixel grades + ASCII renders, so pure-text LLMs can 'see' images without any vision model.",
   "private": false,
   "type": "module",

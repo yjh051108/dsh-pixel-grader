@@ -190,10 +190,10 @@ export function installPixelTools(ctx: ToolsContext): () => void {
     parameters: {
       input: { type: 'string', required: true, description: '图片或视频路径' },
       time: { type: 'string', description: '抽帧时间点（秒或 时:分:秒，如 "12.5" / "00:01:02"；缺省首帧）' },
-      width: { type: 'number', description: '分析宽度（32-640；缺省自适应：小图(≤256px)按 2 倍放大，大图 160）' },
+      width: { type: 'number', description: '分析宽度（32-640；缺省自适应：小图(≤256px)按 2 倍放大，大图按原尺寸上限 480——默认即保留细节，无需手动放大）' },
       grid: { type: 'string', description: '网格 "列x行"（默认 "4x3"，最大 12x9）' },
       ascii: { type: 'boolean', description: '是否输出 ASCII 双图（默认 true）' },
-      asciiCols: { type: 'number', description: 'ASCII 列数（32-160，默认 64；图标/线稿建议 120+）' },
+      asciiCols: { type: 'number', description: 'ASCII 列数（32-160；缺省随分析宽度自适应 64-128，大图自动加密；图标/线稿可再手动 128+）' },
       asciiMode: { type: 'string', description: 'ASCII 采样：auto（默认，按黑白切启发式）/ mean / min / max' },
     },
     output: TEXT_OUTPUT,
@@ -203,16 +203,19 @@ export function installPixelTools(ctx: ToolsContext): () => void {
       const pre = needBin(input)
       if (pre) return pre
       const t = parseTime(args.time)
-      // 宽度自适应：素材原始宽 ≤256 → 2 倍放大（上限 320），否则默认 160
+      // 宽度自适应：小图(≤256px)→2 倍放大保线条；大图→按原尺寸但上限 480（默认就保留细节）
       const p = probe(binInfo().ffprobe!, input)
       let width = normWidth(args.width)
       if (args.width === undefined || args.width === null || args.width === '') {
         const srcW = p?.width ?? 0
-        width = srcW > 0 && srcW <= 256 ? Math.max(64, Math.min(320, srcW * 2)) : 160
+        width = srcW > 0 && srcW <= 256 ? Math.max(64, Math.min(320, srcW * 2))
+          : srcW > 0 ? Math.max(160, Math.min(480, srcW)) : 160
       }
       const grid = parseGrid(args.grid)
       const withAscii = args.ascii !== false
-      const asciiCols = Math.max(32, Math.min(160, Math.round(asNum(args.asciiCols, 64))))
+      // ASCII 列数自适应：随分析宽度加密（0.4×width，64-128），保证大图默认可读
+      const autoCols = Math.max(64, Math.min(128, Math.round(width * 0.4)))
+      const asciiCols = Math.max(32, Math.min(160, Math.round(asNum(args.asciiCols, autoCols))))
       const asciiMode = asStr(args.asciiMode, 'auto').toLowerCase()
       return gradeReport(input, t, width, grid.cols, grid.rows, withAscii, asciiCols, asciiMode)
     },

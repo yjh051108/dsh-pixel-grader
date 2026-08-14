@@ -94,7 +94,11 @@ subtitle reads as one block instead of per-character noise.
    histogram, 8×8-block local contrast, N×M grid partitioning, region detectors.
 3. **Edges**: `edgedetect` filter frame → edge density → sharpness grade.
 4. **Render**: ASCII brightness ramp ` .:-=+*#%@` + hue map (`R O Y G C B P M`, upper=light /
-   lower=dark, `+/-`=gray, `#`=white, ` `=black).
+   lower=dark, `+/-`=gray, `#`=white, ` `=black). Width adapts to the source: small images
+   (≤256px) are upscaled 2× to preserve strokes; larger sources are analyzed near their
+   native size (cap 480) — detail is kept by default, no manual upscaling. Column count also
+   adapts to the analysis width (64–128, `asciiCols` to override), so multi-subject
+   compositions are readable without extra arguments.
 5. **Infer**: heuristic scene rules (sky / night / vegetation / portrait / warm light /
    screen / line-art icon…) with confidence + evidence.
 6. **OCR** (optional): frame → temp PNG → tesseract TSV → per-line text blocks with
@@ -113,7 +117,8 @@ sampling — and fully readable with **min-pooling** at 128 cols.
 - black-cut > 35% → `max` (bright strokes / glow on dark background survive)
 - otherwise → `mean` (smooth, photo-typical)
 
-For icons/line-art also raise `asciiCols` (default 64, up to 160).
+`asciiCols` adapts to the analysis width (64–128) by default; for icons/line-art push it to
+160 manually (`asciiCols=160`).
 
 ## Usage
 
