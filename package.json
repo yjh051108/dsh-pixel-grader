@@ -1,0 +1,37 @@
+{
+  "name": "@dsh-external/dsh-pixel-grader",
+  "version": "0.1.0",
+  "description": "Non-Multimodal Vision Embedding for DSH: a native vision-assist toolkit that turns frames into structured pixel grades + ASCII renders, so pure-text LLMs can 'see' images without any vision model.",
+  "private": false,
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/types/index.d.ts",
+  "files": [
+    "lib"
+  ],
+  "license": "BSD-3-Clause",
+  "keywords": [
+    "dsh",
+    "plugin",
+    "vision",
+    "multimodal",
+    "ascii",
+    "pixel",
+    "llm",
+    "image-analysis"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.0.1-rc <2",
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc <2",
+    "cordis": ">=4.0.0-rc <5",
+    "schemastery": "^3.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "typescript": "^5.9.0"
+  },
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}
