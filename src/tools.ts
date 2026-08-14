@@ -1,6 +1,6 @@
 /**
- * dsh-pixel-grader — 模型面工具集（4 工具）：
- *   pixel_env / pixel_grade / pixel_scan / pixel_compare
+ * dsh-pixel-grader — 模型面工具集（5 工具）：
+ *   pixel_env / pixel_grade / pixel_scan / pixel_compare / pixel_ocr
  * 全部输出为纯文本分级报告，让纯文本模型"读图"（零多模态依赖）。
  * 领域逻辑在 ./engine.ts。
  */
@@ -13,6 +13,7 @@ import {
   binInfo, probe, grabFrame, grabEdge, analyzeFrame, edgeDensityOf,
   asciiBright, asciiHue, grade, guessScene, layoutLine,
   scanVideo, compareFrames, parseTime, fmtTime, hueLabel,
+  ocrFrame, classifyWords,
   type FrameAnalysis, type RawFrame,
 } from './engine.js'
 
@@ -171,11 +172,13 @@ export function installPixelTools(ctx: ToolsContext): () => void {
       lines.push('┌─ 像素分级环境（pixel-grader，零多模态依赖）')
       lines.push('│ ffmpeg : ' + (b.ffmpeg ? '✓ ' + b.ffmpeg + (b.ver ? '  [' + b.ver + ']' : '') : '✗ 未找到'))
       lines.push('│ ffprobe: ' + (b.ffprobe ? '✓ ' + b.ffprobe : '✗ 未找到'))
+      lines.push('│ OCR    : ' + (b.tesseract ? '✓ ' + b.tesseract + '（语言：' + (b.tessLangs.join('/') || '无') + '）' : '✗ 未找到 → 下载 tesseract 便携版到 C:\\clip-tools\\tesseract\\（exe + tessdata\\chi_sim.traineddata 即可直用）'))
       lines.push('├─ 工具速查：')
       lines.push('│ pixel_grade   单帧/单图像素分级报告（曝光/色彩/细节/区域/布局 + ASCII 双图 + 场景推断）')
       lines.push('│ pixel_scan    视频全片扫描（逐段分级摘要 + 亮度曲线 + 突变点）')
       lines.push('│ pixel_compare 两帧对比（相似度 + 亮度/色彩/结构差 + 结论）')
-      lines.push('└─ 用法：pixel_grade <图片或视频路径> [time] [width] [grid] [ascii]')
+      lines.push('│ pixel_ocr     本地 OCR（tesseract）定位画面文字：内容 + 置信度 + 归一化坐标 + 区域归类')
+      lines.push('└─ 用法：pixel_grade <图片或视频> [time] [width] [grid] [ascii] [asciiCols] [asciiMode] ｜ pixel_ocr <图片或视频> [time]')
       return lines.join('\n')
     },
   })))
@@ -307,6 +310,72 @@ export function installPixelTools(ctx: ToolsContext): () => void {
       lines.push('│ A      : ' + briefA(res.a))
       lines.push('│ B      : ' + briefA(res.b))
       lines.push('└─ 参考   : ≥85% 同景/静止，60-85% 同景微变，35-60% 运镜/内容变化，<35% 场景切换/剪辑点')
+      return lines.join('\n')
+    },
+  })))
+
+  // 5) 本地 OCR（tesseract 便携版，无依赖直装）
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'pixel_ocr',
+    description: '本地 OCR 文字定位（tesseract 静态二进制 + tessdata 语言包，无 Python/无运行时依赖）：抽帧 → 识别文字 → 输出每块文本内容 + 置信度 + 归一化坐标(x%,y%,宽,高) + 区域归类（底部字幕带/顶部区/水印候选/logo候选等），并给文字分布汇总。用于定位画面里的字幕、标题、logo、水印文字。零云零多模态模型。',
+    parameters: {
+      input: { type: 'string', required: true, description: '图片或视频路径' },
+      time: { type: 'string', description: '抽帧时间点（秒或 时:分:秒；缺省首帧）' },
+      lang: { type: 'string', description: '语言（默认 chi_sim+eng，逗号或加号分隔，如 "chi_sim" / "eng"）' },
+      psm: { type: 'number', description: 'tesseract 页面分割模式：11 稀疏文本（默认，适合视频画面/字幕）；3 自动分页（适合整页文档）；7 单行文本；6 单块' },
+      minConf: { type: 'number', description: '最低置信度过滤（0-100，默认 40）' },
+      maxW: { type: 'number', description: '抽帧宽度上限（默认 1600，越大越准越慢）' },
+      maxBoxes: { type: 'number', description: '最多输出文字块数（默认 40，超出截断）' },
+    },
+    output: TEXT_OUTPUT,
+    isConcurrencySafe: () => true,
+    execute: async (args: Record<string, unknown>) => {
+      const input = asStr(args.input)
+      const pre = needBin(input)
+      if (pre) return pre
+      const b = binInfo()
+      if (!b.tesseract) return err('未找到 tesseract——下载便携版到 C:\\clip-tools\\tesseract\\（含 tesseract.exe 与 tessdata\\chi_sim.traineddata）后重试')
+      const t = parseTime(args.time)
+      const lang = asStr(args.lang, 'chi_sim+eng').replace(/,/g, '+')
+      const psm = Math.max(1, Math.min(13, Math.round(asNum(args.psm, 11))))
+      const minConf = Math.max(0, Math.min(100, Math.round(asNum(args.minConf, 40))))
+      const maxW = Math.max(320, Math.min(3200, Math.round(asNum(args.maxW, 1600))))
+      const maxBoxes = Math.max(1, Math.min(100, Math.round(asNum(args.maxBoxes, 40))))
+      // 抽帧缩放后尺寸（TSV 无帧尺寸，用 ffprobe 原始尺寸换算）
+      const p = probe(b.ffprobe!, input)
+      let frameW = 0, frameH = 0
+      if (p?.width && p?.height) {
+        frameW = Math.min(p.width, maxW)
+        frameH = Math.max(2, Math.round(p.height * frameW / p.width / 2) * 2)
+      }
+      const r = ocrFrame(b.tesseract, b.ffmpeg!, input, t, lang, psm, minConf, maxW, frameW, frameH)
+      if (!r.ok) return err('OCR 失败：' + (r.err ?? '未知'))
+      const words = frameW > 0 && frameH > 0 ? classifyWords(r.words, frameW, frameH) : r.words
+      const lines: string[] = []
+      lines.push('┌─ OCR 定位：' + basename(input) + '  @ ' + (t !== null ? fmtTime(t) : '首帧')
+        + '（tesseract · ' + lang + ' · psm' + psm + ' · 检出 ' + words.length + ' 块）')
+      if (!words.length) {
+        lines.push('│ （未检出文字——可调 minConf=20 或 psm=3 重试）')
+      } else {
+        const shown = words.slice(0, maxBoxes)
+        for (let i = 0; i < shown.length; i++) {
+          const wd = shown[i]
+          lines.push('│ ' + String(i + 1).padStart(2) + '. "' + (wd.text.length > 60 ? wd.text.slice(0, 60) + '…' : wd.text) + '"'
+            + '  conf ' + Math.round(wd.conf)
+            + ' ｜ ' + wd.region + ' (x' + Math.round(wd.x) + '%, y' + Math.round(wd.y) + '%, w' + Math.round(wd.w) + '%, h' + Math.round(wd.h) + '%)')
+        }
+        if (words.length > maxBoxes) lines.push('│ …共 ' + words.length + ' 块，仅显示前 ' + maxBoxes + '（可调 maxBoxes）')
+        // 分布汇总
+        const dist = new Map<string, number>()
+        for (const wd of words) dist.set(wd.region, (dist.get(wd.region) ?? 0) + 1)
+        lines.push('├─ 分布   : ' + [...dist.entries()].map(([k, v]) => k + '×' + v).join(' ｜ '))
+        const sub = words.filter(w => w.region === '底部字幕带')
+        const hasTitle = words.some(w => w.region === '顶部区' && w.w > 20)
+        const tip: string[] = []
+        if (sub.length) tip.push('底部字幕带 ' + sub.length + ' 块（' + sub.map(s => '"' + (s.text.length > 12 ? s.text.slice(0, 12) + '…' : s.text) + '"').join('、') + '）')
+        if (hasTitle) tip.push('顶部有标题/横幅')
+        lines.push('└─ 结论   : ' + (tip.length ? tip.join('；') + '。' : '散落文字，无显著字幕/标题带。') + ' 需要读字幕内容可用本工具对多帧连续调用')
+      }
       return lines.join('\n')
     },
   })))

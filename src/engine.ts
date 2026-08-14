@@ -5,9 +5,9 @@
  * 输出全部为结构化文本，供纯文本模型"读图"。
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 
 const EXE = process.platform === 'win32' ? '.exe' : ''
 
@@ -17,6 +17,8 @@ export interface BinInfo {
   ffmpeg: string | null
   ffprobe: string | null
   ver: string | null
+  tesseract: string | null
+  tessLangs: string[]
 }
 
 function toolRoots(): string[] {
@@ -54,9 +56,26 @@ function ffCandidates(name: string): string[] {
 
 let cachedBin: BinInfo | null = null
 
+function tessCandidates(name: string): string[] {
+  const out: string[] = []
+  for (const r of toolRoots()) out.push(join(r, 'tesseract', name + EXE), join(r, 'tesseract/bin', name + EXE))
+  out.push(name)
+  return out
+}
+
+function tessLangsOf(bin: string): string[] {
+  const dir = join(dirname(bin), 'tessdata')
+  try {
+    return readdirSync(dir)
+      .filter(f => f.endsWith('.traineddata'))
+      .map(f => f.replace(/\.traineddata$/, ''))
+      .sort()
+  } catch { return [] }
+}
+
 export function binInfo(): BinInfo {
   if (cachedBin) return cachedBin
-  const info: BinInfo = { ffmpeg: null, ffprobe: null, ver: null }
+  const info: BinInfo = { ffmpeg: null, ffprobe: null, ver: null, tesseract: null, tessLangs: [] }
   for (const cand of ffCandidates('ffmpeg')) {
     const p = runProbe(cand, ['-version'])
     if (p.ok && /ffmpeg version/i.test(p.out)) { info.ffmpeg = cand; info.ver = p.out.split('\n')[0] ?? null; break }
@@ -69,6 +88,14 @@ export function binInfo(): BinInfo {
     for (const cand of ffCandidates('ffprobe')) {
       const p = runProbe(cand, ['-version'])
       if (p.ok && /ffprobe version/i.test(p.out)) { info.ffprobe = cand; break }
+    }
+  }
+  for (const cand of tessCandidates('tesseract')) {
+    const p = runProbe(cand, ['--version'])
+    if (p.ok && /tesseract/i.test(p.out)) {
+      info.tesseract = cand
+      info.tessLangs = tessLangsOf(cand)
+      break
     }
   }
   cachedBin = info
@@ -648,4 +675,128 @@ export function compareFrames(
   const sim = Math.max(0, Math.min(100, 100 * (1 - (0.4 * meanDiff + 0.2 * colorDiff + 0.4 * gridDiff))))
   const conclusion = sim >= 85 ? '几乎相同（同景/静止）' : sim >= 60 ? '相似（同景微变）' : sim >= 35 ? '有差异（运镜/内容变化）' : '差异显著（场景切换/剪辑点）'
   return { ok: true, result: { sim, meanDiff, colorDiff, gridDiff, a, b, conclusion } }
+}
+
+// ───────────────────────── OCR（tesseract 便携版，本地无依赖） ─────────────────────────
+
+export interface OcrWord {
+  text: string
+  conf: number
+  x: number // 相对坐标 %
+  y: number
+  w: number
+  h: number
+  region: string
+}
+
+export interface OcrResult {
+  ok: boolean
+  words: OcrWord[]
+  lang: string
+  psm: number
+  err?: string
+  width: number
+  height: number
+}
+
+/** OCR 暂存目录：优先纯 ASCII 路径（C:\clip-tools\stage\pixel-grader），fallback 系统临时目录 */
+function ocrStageDir(): string {
+  for (const r of toolRoots()) {
+    if (!/[^\x00-\x7f]/.test(r)) {
+      try {
+        const d = join(r, 'stage', 'pixel-grader')
+        mkdirSync(d, { recursive: true })
+        return d
+      } catch { /* ignore */ }
+    }
+  }
+  return tmpdir()
+}
+
+/**
+ * 抽帧 → 临时 PNG → tesseract TSV（word 级 box）→ 坐标归一化。
+ * tesseract 为静态二进制 + tessdata 语言包，无 Python/无运行时依赖。
+ * frameW/frameH：抽帧缩放后的实际尺寸（由调用方用 ffprobe 计算），
+ * 缺省时用 word 最大右下角兜底。
+ */
+export function ocrFrame(
+  tessBin: string, ffBin: string, input: string, t: number | null,
+  lang: string, psm: number, minConf: number, maxW: number,
+  frameW?: number, frameH?: number,
+): OcrResult {
+  const stage = ocrStageDir()
+  const pngPath = join(stage, 'ocr-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + '.png')
+  const fa = [...QUIET]
+  if (t !== null && t > 0) fa.push('-ss', String(t))
+  fa.push('-i', input, '-frames:v', '1', '-vf', 'scale=min(iw\\,' + maxW + '):-2', '-y', pngPath)
+  const fr = run(ffBin, fa, 60000)
+  if (!fr.ok) {
+    try { rmSync(pngPath, { force: true }) } catch { /* ignore */ }
+    return { ok: false, words: [], lang, psm, err: '抽帧失败：' + (fr.out.slice(0, 200) || '未知'), width: 0, height: 0 }
+  }
+  const ta = [pngPath, 'stdout', '-l', lang, '--psm', String(psm), 'tsv']
+  const tr = spawnSync(tessBin, ta, { encoding: 'utf8', timeout: 120000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 })
+  try { rmSync(pngPath, { force: true }) } catch { /* ignore */ }
+  if (tr.error) return { ok: false, words: [], lang, psm, err: 'tesseract 执行失败：' + String(tr.error), width: 0, height: 0 }
+  if (tr.status !== 0) return { ok: false, words: [], lang, psm, err: 'tesseract 退出 ' + tr.status + '：' + String(tr.stderr ?? '').slice(0, 300), width: 0, height: 0 }
+
+  // 解析 TSV（UTF-8），按 (block,line) 聚合 word → 行级文本块
+  const tsv = String(tr.stdout ?? '')
+  const rows = tsv.split(/\r?\n/).filter(l => l.length > 0)
+  interface Group { texts: string[]; confs: number[]; left: number; top: number; right: number; bottom: number }
+  const groups = new Map<string, Group>()
+  for (const line of rows) {
+    const cols = line.split('\t')
+    if (cols.length < 12 || cols[0] === 'level') continue
+    if (parseInt(cols[0], 10) !== 5) continue // word 级
+    const text = (cols[11] ?? '').trim()
+    const conf = parseFloat(cols[10] ?? '-1')
+    const left = parseInt(cols[6], 10), top = parseInt(cols[7], 10)
+    const w = parseInt(cols[8], 10), h = parseInt(cols[9], 10)
+    if (!text || !isFinite(conf) || conf < minConf) continue
+    if (!isFinite(left) || !isFinite(top) || !isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) continue
+    const key = cols[2] + ':' + cols[4] // block_num:line_num
+    const g = groups.get(key)
+    if (g) {
+      g.texts.push(text); g.confs.push(conf)
+      g.left = Math.min(g.left, left); g.top = Math.min(g.top, top)
+      g.right = Math.max(g.right, left + w); g.bottom = Math.max(g.bottom, top + h)
+    } else {
+      groups.set(key, { texts: [text], confs: [conf], left, top, right: left + w, bottom: top + h })
+    }
+  }
+  const words: OcrWord[] = []
+  for (const g of groups.values()) {
+    const confAvg = g.confs.reduce((a, b) => a + b, 0) / g.confs.length
+    words.push({
+      text: g.texts.join(' '),
+      conf: confAvg,
+      x: g.left, y: g.top,
+      w: g.right - g.left, h: g.bottom - g.top,
+      region: '',
+    })
+  }
+  words.sort((a, b) => a.y - b.y || a.x - b.x)
+  return { ok: true, words, lang, psm, width: frameW ?? 0, height: frameH ?? 0 }
+}
+
+/** 文字区域归类（字幕带/标题/水印等），坐标归一化为 % */
+export function classifyWords(words: OcrWord[], frameW: number, frameH: number): OcrWord[] {
+  const out: OcrWord[] = []
+  for (const wd of words) {
+    const x = wd.x / frameW * 100, y = wd.y / frameH * 100, w = wd.w / frameW * 100, h = wd.h / frameH * 100
+    const cy = y + h / 2, cx = x + w / 2
+    let region: string
+    if (cy >= 78 && w >= 20 && h <= 14) region = '底部字幕带'
+    else if (cy >= 75) region = '底部带'
+    else if (cy <= 25) region = '顶部区'
+    else if (cx <= 15 && cy > 70) region = '左下角（水印候选）'
+    else if (cx >= 85 && cy > 70) region = '右下角（水印候选）'
+    else if (cx <= 15 && cy < 30) region = '左上角（logo候选）'
+    else if (cx >= 85 && cy < 30) region = '右上角（logo候选）'
+    else if (w >= 30 && h <= 10) region = '横幅文字带'
+    else region = '中部区'
+    out.push({ text: wd.text, conf: wd.conf, x, y, w, h, region })
+  }
+  return out
 }

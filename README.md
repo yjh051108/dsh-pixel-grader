@@ -52,10 +52,39 @@ Multimodal models see pixels natively. Pure-text LLMs cannot. This plugin is the
 
 | Tool | Purpose |
 |---|---|
-| `pixel_env` | Environment self-check (ffmpeg/ffprobe) + tool cheat-sheet |
+| `pixel_env` | Environment self-check (ffmpeg/ffprobe/tesseract) + tool cheat-sheet |
 | `pixel_grade` | Single-frame full grading: exposure Lv0-4 + histogram, color (dominant hue / saturation / warmth), detail (edge density / local contrast), region shares (sky / vegetation / skin / pure black / pure white), grid layout, **ASCII brightness + hue maps**, heuristic scene inference + one-line brief |
 | `pixel_scan` | Whole-video scan: per-sample grading summary + brightness curve + abrupt-change markers (scene-cut candidates) |
 | `pixel_compare` | Two-frame similarity (weighted brightness/color/structure difference) + conclusion (same scene / slight change / moved / scene cut) |
+| `pixel_ocr` | **Local OCR text localization** (portable tesseract, no Python/runtime deps): per-block text + confidence + normalized coords + region class (subtitle band / title / watermark candidates…) + distribution summary |
+
+## OCR: local, dependency-free, one-command install
+
+`pixel_ocr` uses a **portable tesseract binary + tessdata language packs** — no Python,
+no pip, no runtime installs. One command installs everything to `C:\clip-tools\tesseract\`
+(exe + DLLs + `chi_sim`/`eng`/`osd`), works without admin rights:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-tesseract.ps1
+```
+
+The script downloads the UB-Mannheim NSIS installer and 7-Zip self-extractor, unpacks them
+with no elevation, then fetches `tessdata_fast/chi_sim.traineddata` (~2.4 MB).
+
+OCR output is designed for text models: each block gets **text + confidence + normalized
+box (x%, y%, w%, h%) + region class** (`底部字幕带` subtitle band, `顶部区` title area,
+`水印候选` watermark candidate, `logo候选`…), plus a distribution summary and a conclusion
+line (subtitle present? title band? scattered text?). Words are merged per line, so a
+subtitle reads as one block instead of per-character noise.
+
+```text
+┌─ OCR 定位：ocr-test.png  @ 首帧（tesseract · chi_sim+eng · psm11 · 检出 4 块）
+│  1. "LOGO 频道"  conf 91 ｜ 顶部区 (x80%, y5%, w16%, h5%)
+│  2. "像素 分 级 工具 测试"  conf 97 ｜ 顶部区 (x27%, y13%, w46%, h14%)
+│  3. "DeepSeek Vision Embedding"  conf 95 ｜ 横幅文字带 (x32%, y31%, w43%, h6%)
+│  4. "底部 字幕 : 今天 天 气 真 好"  conf 91 ｜ 底部字幕带 (x30%, y79%, w47%, h11%)
+└─ 结论   : 底部字幕带 1 块；顶部有标题/横幅。
+```
 
 ## How it works
 
@@ -68,6 +97,8 @@ Multimodal models see pixels natively. Pure-text LLMs cannot. This plugin is the
    lower=dark, `+/-`=gray, `#`=white, ` `=black).
 5. **Infer**: heuristic scene rules (sky / night / vegetation / portrait / warm light /
    screen / line-art icon…) with confidence + evidence.
+6. **OCR** (optional): frame → temp PNG → tesseract TSV → per-line text blocks with
+   normalized coordinates and region classification.
 
 ## Why extreme pooling matters
 
@@ -93,6 +124,8 @@ pixel_grade D:\assets\logo.png asciiCols=128        # line-art: more columns
 pixel_grade D:\assets\dark.png asciiMode=max        # force max on dark background
 pixel_scan  D:\assets\clip.mp4 step=5
 pixel_compare a.mp4 b.mp4 timeA=10 timeB=20
+pixel_ocr   D:\assets\clip.mp4 time="00:00:05"      # locate subtitle/title text
+pixel_ocr   D:\assets\shot.png psm=3 minConf=30     # full-page document mode
 ```
 
 ## Install (DSH + super-injector)
